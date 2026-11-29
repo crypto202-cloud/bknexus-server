@@ -24,13 +24,9 @@ const CURRENT_YEAR = new Date().getFullYear();
 const SEASON_YEAR = new Date().getMonth() >= 6 ? CURRENT_YEAR : CURRENT_YEAR - 1;
 
 // --- SECURITY MIDDLEWARE ---
-// This blocks any request that doesn't have the secret key
 app.use((req, res, next) => {
-  // Allow the root URL for health checks
   if (req.path === '/') return next();
-
   const clientKey = req.headers['x-internal-key'];
-  
   if (!clientKey || clientKey !== process.env.INTERNAL_API_KEY) {
     console.log(`🛑 Blocked unauthorized request to: ${req.path}`);
     return res.status(401).json({ error: "Unauthorized. Missing or invalid API key." });
@@ -49,7 +45,7 @@ const LEAGUES = [
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function safeFetch(url) {
-  await sleep(1500);
+  await sleep(4000); // 4-second delay to respect API limits
   let attempts = 0;
   const maxAttempts = getKeyCount() + 1;
 
@@ -59,7 +55,7 @@ async function safeFetch(url) {
     if (res.status === 429) {
       rotateKey();
       attempts++;
-      await sleep(1000);
+      await sleep(2000);
       continue;
     }
     return res;
@@ -85,28 +81,6 @@ async function fetchNews() {
     console.log(`✅ Cached ${news.length} news articles.`);
   } catch (error) {
     console.error("News Error:", error.message);
-  }
-}
-
-// --- LIVE SCORE FETCHER ---
-async function fetchLiveScores() {
-  try {
-    const url = `${API_BASE}/matches?status=IN_PLAY`;
-    const res = await safeFetch(url);
-    const data = await res.json();
-    if (data.matches && data.matches.length > 0) {
-      const liveMatches = data.matches.map(match => ({
-        id: match.id, homeTeam: match.homeTeam.name, awayTeam: match.awayTeam.name,
-        homeLogo: match.homeTeam.crest, awayLogo: match.awayTeam.crest,
-        homeScore: match.score.fullTime.home ?? 0, awayScore: match.score.fullTime.away ?? 0,
-        minute: match.minute || 'LIVE', league: match.competition.name,
-      }));
-      cache.set('live_matches', liveMatches);
-    } else {
-      cache.set('live_matches', []);
-    }
-  } catch (error) {
-    console.error("Live Error:", error.message);
   }
 }
 
@@ -206,12 +180,12 @@ async function scanAllMatches() {
   }
 }
 
+// Run on start (with delays to protect API)
 fetchNews();
-fetchLiveScores();
-fetchAllStandings();
-scanAllMatches();
+setTimeout(fetchAllStandings, 10000); 
+setTimeout(scanAllMatches, 60000); 
 
-cron.schedule('* * * * *', () => { fetchLiveScores(); }); 
+// Cron Jobs (Live scores disabled)
 cron.schedule('*/30 * * * *', () => { fetchNews(); }); 
 cron.schedule('0 6 * * *', () => { scanAllMatches(); fetchAllStandings(); }); 
 
@@ -225,7 +199,7 @@ app.get('/api/daily-picks', (req, res) => {
   if (cachedMatches && cachedMatches.length === 0) return res.json({ message: "No matches.", matches: [], status: 'empty' });
   res.json({ matches: cachedMatches, status: 'success' });
 });
-app.get('/api/live', (req, res) => res.json({ matches: cache.get('live_matches') || [] }));
+app.get('/api/live', (req, res) => res.json({ matches: [] })); // Returns empty since live is disabled
 app.get('/api/stats/:leagueId', (req, res) => {
   const allStandings = cache.get('league_standings') || {};
   const table = allStandings[parseInt(req.params.leagueId)];
