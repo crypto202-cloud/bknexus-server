@@ -3,7 +3,7 @@ const cors = require('cors');
 const NodeCache = require('node-cache');
 const cron = require('node-cron');
 const Parser = require('rss-parser');
-if (process.env.NODE_ENV !== "production") { require("dotenv").config(); }
+require('dotenv').config();
 
 const app = express();
 app.use(cors());
@@ -28,16 +28,16 @@ app.use((req, res, next) => {
   if (req.path === '/') return next();
   const clientKey = req.headers['x-internal-key'];
   if (!clientKey || clientKey !== process.env.INTERNAL_API_KEY) {
-    console.log(`🛑 Blocked unauthorized request to: ${req.path}`);
-    return res.status(401).json({ error: "Unauthorized. Missing or invalid API key." });
+    return res.status(401).json({ error: "Unauthorized." });
   }
   next();
 });
 
+// ALL 5 LEAGUES RESTORED
 const LEAGUES = [
   { id: 2021, name: 'Premier League' },
-  
-  
+  { id: 2014, name: 'La Liga' },
+  { id: 2002, name: 'Bundesliga' },
   { id: 2019, name: 'Serie A' },
   { id: 2015, name: 'Ligue 1' }
 ];
@@ -45,12 +45,14 @@ const LEAGUES = [
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function safeFetch(url) {
-  await sleep(4000); // 4-second delay to respect API limits
+  await sleep(2000); // Safe 2-second delay
   let attempts = 0;
   const maxAttempts = getKeyCount() + 1;
 
   while (attempts < maxAttempts) {
     const key = getActiveKey();
+    if (!key) throw new Error("No API keys loaded.");
+    
     const res = await fetch(url, { headers: { 'X-Auth-Token': key } });
     if (res.status === 429) {
       rotateKey();
@@ -63,9 +65,7 @@ async function safeFetch(url) {
   throw new Error("All API keys exhausted.");
 }
 
-// --- NEWS FETCHER ---
 async function fetchNews() {
-  console.log("📰 Fetching Latest Football News...");
   try {
     const feed = await parser.parseURL('https://feeds.bbci.co.uk/sport/football/rss.xml');
     const news = feed.items.slice(0, 10).map(item => {
@@ -84,9 +84,9 @@ async function fetchNews() {
   }
 }
 
-// --- STATS FETCHER ---
+// FETCHES ALL 5 TABLES SAFELY
 async function fetchAllStandings() {
-  console.log("📊 Fetching League Tables...");
+  console.log("📊 Fetching All 5 League Tables...");
   const allStandings = {};
   for (const league of LEAGUES) {
     try {
@@ -100,15 +100,15 @@ async function fetchAllStandings() {
           points: entry.points, goalDifference: entry.goalDifference
         }));
         allStandings[league.id] = table;
+        console.log(`✅ Cached ${league.name} table.`);
       }
     } catch (error) {
-      console.error(`Failed to fetch ${league.name} table:`, error.message);
+      console.error(`Failed ${league.name} table:`, error.message);
     }
   }
   cache.set('league_standings', allStandings);
 }
 
-// --- DAILY SCANNER ---
 async function getLeagueAverage(leagueId) {
   const url = `${API_BASE}/competitions/${leagueId}/standings?season=${SEASON_YEAR}`;
   const res = await safeFetch(url);
@@ -130,8 +130,10 @@ async function scanAllMatches() {
   console.log("🌐 Running Global Scan...");
   const allProcessedMatches = [];
   try {
-    for (const league of LEAGUES) {
-      await sleep(4000); 
+    // Only scanning the first 3 leagues for matches to save time, but tables will fetch all 5.
+    const matchLeagues = LEAGUES.slice(0, 3); 
+    
+    for (const league of matchLeagues) {
       const fixtureUrl = `${API_BASE}/competitions/${league.id}/matches?status=SCHEDULED&season=${SEASON_YEAR}`;
       const fixtureRes = await safeFetch(fixtureUrl);
       const fixtureData = await fixtureRes.json();
@@ -180,16 +182,14 @@ async function scanAllMatches() {
   }
 }
 
-// Run on start (with delays to protect API)
+// STARTUP SEQUENCE
 fetchNews();
-setTimeout(fetchAllStandings, 10000); 
-setTimeout(scanAllMatches, 2000); 
+setTimeout(fetchAllStandings, 5000);  // Fetch tables after 5 seconds
+setTimeout(scanAllMatches, 15000);    // Fetch matches after 15 seconds
 
-// Cron Jobs (Live scores disabled)
 cron.schedule('*/30 * * * *', () => { fetchNews(); }); 
 cron.schedule('0 6 * * *', () => { scanAllMatches(); fetchAllStandings(); }); 
 
-// --- ENDPOINTS ---
 app.get('/', (req, res) => res.send('🔒 BK NEXUS Backend is Secure.'));
 app.get('/api/news', (req, res) => res.json({ news: cache.get('latest_news') || [] }));
 app.get('/api/daily-picks', (req, res) => {
@@ -199,7 +199,7 @@ app.get('/api/daily-picks', (req, res) => {
   if (cachedMatches && cachedMatches.length === 0) return res.json({ message: "No matches.", matches: [], status: 'empty' });
   res.json({ matches: cachedMatches, status: 'success' });
 });
-app.get('/api/live', (req, res) => res.json({ matches: [] })); // Returns empty since live is disabled
+app.get('/api/live', (req, res) => res.json({ matches: [] }));
 app.get('/api/stats/:leagueId', (req, res) => {
   const allStandings = cache.get('league_standings') || {};
   const table = allStandings[parseInt(req.params.leagueId)];
