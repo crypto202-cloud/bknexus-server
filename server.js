@@ -36,8 +36,8 @@ app.use((req, res, next) => {
 
 const LEAGUES = [
   { id: 2021, name: 'Premier League' },
-  { id: 2014, name: 'La Liga' },
-  { id: 2002, name: 'Bundesliga' },
+  
+  
   { id: 2019, name: 'Serie A' },
   { id: 2015, name: 'Ligue 1' }
 ];
@@ -183,7 +183,7 @@ async function scanAllMatches() {
 // Run on start (with delays to protect API)
 fetchNews();
 setTimeout(fetchAllStandings, 10000); 
-setTimeout(scanAllMatches, 60000); 
+setTimeout(scanAllMatches, 2000); 
 
 // Cron Jobs (Live scores disabled)
 cron.schedule('*/30 * * * *', () => { fetchNews(); }); 
