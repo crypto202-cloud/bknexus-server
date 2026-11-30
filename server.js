@@ -60,7 +60,10 @@ async function safeFetch(url) {
     }
     return res;
   }
-  throw new Error("All API keys exhausted.");
+  // If exhausted, wait 60 seconds instead of crashing
+  console.log("⏳ All keys exhausted. Waiting 60 seconds for reset...");
+  await sleep(60000);
+  return safeFetch(url); 
 }
 
 async function fetchNews() {
@@ -82,6 +85,7 @@ async function fetchNews() {
 }
 
 async function fetchAllStandings() {
+  console.log("📊 Fetching League Tables (with 60s delays)...");
   const allStandings = {};
   for (const league of LEAGUES) {
     try {
@@ -95,8 +99,10 @@ async function fetchAllStandings() {
           points: entry.points, goalDifference: entry.goalDifference
         }));
         allStandings[league.id] = table;
+        console.log(`✅ Cached ${league.name} table.`);
       }
     } catch (error) { }
+    await sleep(60000); // Wait 1 minute before the next league table
   }
   cache.set('league_standings', allStandings);
 }
@@ -119,11 +125,12 @@ async function getTeamRecentMatches(teamId) {
 }
 
 async function scanAllMatches() {
-  console.log("🌐 Running Daily Snapshot...");
+  console.log("🌐 Running Daily Snapshot (Today's matches only)...");
   const allProcessedMatches = [];
   
   try {
     for (const league of LEAGUES) {
+      console.log(`Analyzing ${league.name}...`);
       const fixtureUrl = `${API_BASE}/competitions/${league.id}/matches?status=SCHEDULED&season=${SEASON_YEAR}`;
       const fixtureRes = await safeFetch(fixtureUrl);
       const fixtureData = await fixtureRes.json();
@@ -131,12 +138,12 @@ async function scanAllMatches() {
       if (fixtureData.matches && fixtureData.matches.length > 0) {
         
         const now = new Date();
+        // Look at today and tomorrow (48 hours)
         const next48Hours = new Date(now.getTime() + (48 * 60 * 60 * 1000));
         
-        // Filter for next 48 hours
         let upcomingMatches = fixtureData.matches.filter(m => new Date(m.utcDate) <= next48Hours);
         
-        // If no matches in 48 hours, grab the VERY NEXT match for this league so we can show the date
+        // If no matches in 48 hours, grab the next 1 match as fallback
         if (upcomingMatches.length === 0) {
           upcomingMatches = fixtureData.matches.slice(0, 1);
         }
@@ -146,7 +153,6 @@ async function scanAllMatches() {
 
         for (const fixture of upcomingMatches) {
           const matchDate = new Date(fixture.utcDate);
-          // Check if this match is actually happening in the next 48 hours
           const isWithin48Hours = matchDate <= next48Hours;
 
           const homeRecent = await getTeamRecentMatches(fixture.homeTeam.id);
@@ -163,7 +169,7 @@ async function scanAllMatches() {
             id: fixture.id, homeTeam: fixture.homeTeam.name, awayTeam: fixture.awayTeam.name,
             homeLogo: fixture.homeTeam.crest, awayLogo: fixture.awayTeam.crest,
             league: league.name, date: fixture.utcDate,
-            isFuture: !isWithin48Hours, // Flag to tell frontend if this is a future match
+            isFuture: !isWithin48Hours,
             homeForm: homeForm.formString, awayForm: awayForm.formString,
             predictions: { ...matchResult, ...bttsData, ...overUnderData, confidence: maxWinProb }
           };
@@ -172,11 +178,16 @@ async function scanAllMatches() {
           allProcessedMatches.push(matchData);
         }
       }
+      
+      // WAIT 60 SECONDS BEFORE THE NEXT LEAGUE
+      if (league.id !== LEAGUES[LEAGUES.length - 1].id) {
+        console.log("⏳ Waiting 60 seconds for API limits to reset before next league...");
+        await sleep(60000);
+      }
     }
 
     if (allProcessedMatches.length > 0) {
       cache.set('all_matches_data', allProcessedMatches);
-      // Sort so today's matches appear first, then future matches
       const sortedMatches = allProcessedMatches.sort((a, b) => {
         if (a.isFuture === b.isFuture) return b.predictions.confidence - a.predictions.confidence;
         return a.isFuture ? 1 : -1;
@@ -196,7 +207,7 @@ async function scanAllMatches() {
 
 fetchNews();
 setTimeout(fetchAllStandings, 5000); 
-setTimeout(scanAllMatches, 15000); 
+setTimeout(scanAllMatches, 60000); 
 
 cron.schedule('*/30 * * * *', () => { fetchNews(); }); 
 cron.schedule('0 6 * * *', () => { scanAllMatches(); fetchAllStandings(); }); 
