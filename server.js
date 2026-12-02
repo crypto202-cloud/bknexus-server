@@ -81,7 +81,6 @@ async function fetchNews() {
   } catch (error) { }
 }
 
-// --- 1. MATCH SCANNER ---
 async function getLeagueAverage(leagueId) {
   const url = `${API_BASE}/competitions/${leagueId}/standings?season=${SEASON_YEAR}`;
   const res = await safeFetch(url);
@@ -100,13 +99,16 @@ async function getTeamRecentMatches(teamId) {
 }
 
 async function scanAllMatches() {
-  console.log("🌐 1. Scanning TODAY's Matches...");
+  console.log("🌐 Scanning for matches...");
   const allProcessedMatches = [];
   
   const startOfToday = new Date();
   startOfToday.setHours(0, 0, 0, 0);
   const endOfToday = new Date();
   endOfToday.setHours(23, 59, 59, 999);
+
+  let nextMatchDateStr = null;
+  let isToday = true;
 
   try {
     for (const league of LEAGUES) {
@@ -116,16 +118,37 @@ async function scanAllMatches() {
       const fixtureData = await fixtureRes.json();
       
       if (fixtureData.matches && fixtureData.matches.length > 0) {
-        let todayMatches = fixtureData.matches.filter(m => {
+        
+        // 1. Filter for TODAY
+        let matchesToScan = fixtureData.matches.filter(m => {
           const matchDate = new Date(m.utcDate);
           return matchDate >= startOfToday && matchDate <= endOfToday;
         });
 
-        if (todayMatches.length > 0) {
+        // 2. If NO matches today, find the NEXT available date
+        if (matchesToScan.length === 0) {
+          const nextMatch = fixtureData.matches[0]; // API returns chronological order
+          const nextDate = new Date(nextMatch.utcDate);
+          
+          // Save the date for the frontend banner
+          if (!nextMatchDateStr) {
+            nextMatchDateStr = nextDate.toLocaleDateString('en-GB', { weekday: 'long', month: 'short', day: 'numeric' });
+            isToday = false;
+          }
+
+          // Grab all matches happening on that exact next date
+          matchesToScan = fixtureData.matches.filter(m => {
+            const matchDate = new Date(m.utcDate);
+            return matchDate.toDateString() === nextDate.toDateString();
+          });
+        }
+
+        // If we have matches to scan (today or future), calculate them
+        if (matchesToScan.length > 0) {
           const leagueAvg = await getLeagueAverage(league.id);
           if (!leagueAvg) continue;
 
-          for (const fixture of todayMatches) {
+          for (const fixture of matchesToScan) {
             const homeRecent = await getTeamRecentMatches(fixture.homeTeam.id);
             const awayRecent = await getTeamRecentMatches(fixture.awayTeam.id);
             const homeForm = calculateRecentForm(homeRecent, fixture.homeTeam.id, leagueAvg);
@@ -139,21 +162,24 @@ async function scanAllMatches() {
             const matchData = {
               id: fixture.id, homeTeam: fixture.homeTeam.name, awayTeam: fixture.awayTeam.name,
               homeLogo: fixture.homeTeam.crest, awayLogo: fixture.awayTeam.crest,
-              league: league.name, date: fixture.utcDate, isFuture: false,
-              homeForm: homeForm.formString, awayForm: awayForm.formString,
+              league: league.name, date: fixture.utcDate,
               predictions: { ...matchResult, ...bttsData, ...overUnderData, confidence: maxWinProb }
             };
             
             savePrediction(matchData, matchData.predictions);
             allProcessedMatches.push(matchData);
           }
-        } else {
-          console.log(`No matches today in ${league.name}.`);
         }
       }
       
+      // If we found at least 2 matches today, we don't need to scan all leagues
+      if (isToday && allProcessedMatches.length >= 2) {
+         console.log("Found enough matches for today. Stopping scan to save API.");
+         break;
+      }
+
       if (league.id !== LEAGUES[LEAGUES.length - 1].id) {
-        console.log("⏳ Waiting 60 seconds before next league...");
+        console.log("⏳ Waiting 60 seconds...");
         await sleep(60000);
       }
     }
@@ -161,13 +187,21 @@ async function scanAllMatches() {
     if (allProcessedMatches.length > 0) {
       cache.set('all_matches_data', allProcessedMatches);
       const sortedMatches = allProcessedMatches.sort((a, b) => b.predictions.confidence - a.predictions.confidence);
-      cache.set('daily_top_matches', sortedMatches.slice(0, 10));
+      
+      // Limit to Top 5
+      const topMatches = sortedMatches.slice(0, 5);
+      
+      cache.set('daily_top_matches', {
+        isToday: isToday,
+        nextDate: nextMatchDateStr,
+        matches: topMatches
+      });
       cache.set('scan_status', 'completed');
-      console.log(`✅ Matches Scanned. Cached ${sortedMatches.length} matches for TODAY.`);
+      console.log(`✅ Scan Complete. Cached ${topMatches.length} matches.`);
     } else {
       cache.set('scan_status', 'completed');
-      cache.set('daily_top_matches', []);
-      console.log("✅ No matches today in any league.");
+      cache.set('daily_top_matches', { isToday: true, nextDate: null, matches: [] });
+      console.log("✅ No upcoming matches found in any league.");
     }
   } catch (error) {
     console.error("Scanner Error:", error.message);
@@ -175,9 +209,8 @@ async function scanAllMatches() {
   }
 }
 
-// --- 2. TABLE SCANNER ---
 async function fetchAllStandings() {
-  console.log("📊 2. Fetching League Tables (with 60s delays)...");
+  console.log("📊 Fetching League Tables (with 60s delays)...");
   const allStandings = {};
   for (const league of LEAGUES) {
     try {
@@ -199,28 +232,40 @@ async function fetchAllStandings() {
   console.log("✅ Tables Fetched.");
 }
 
-// --- STARTUP SEQUENCE ---
 fetchNews();
-setTimeout(scanAllMatches, 5000);       // 1. Scan Matches (after 5s)
-setTimeout(fetchAllStandings, 120000);  // 2. Fetch Tables (after 2 minutes)
+setTimeout(scanAllMatches, 5000);       
+setTimeout(fetchAllStandings, 120000);  
 
-// CRON JOBS
 cron.schedule('*/30 * * * *', () => { fetchNews(); }); 
 cron.schedule('0 6 * * *', () => { 
-  console.log("⏰ 6 AM Daily Snapshot Triggered");
   scanAllMatches(); 
-  setTimeout(fetchAllStandings, 120000); // Tables 2 mins after matches
+  setTimeout(fetchAllStandings, 120000); 
 }); 
 
-// --- ENDPOINTS ---
 app.get('/', (req, res) => res.send('🔒 BK NEXUS Backend is Secure.'));
 app.get('/api/news', (req, res) => res.json({ news: cache.get('latest_news') || [] }));
 app.get('/api/daily-picks', (req, res) => {
   const status = cache.get('scan_status');
-  const cachedMatches = cache.get('daily_top_matches');
+  const cachedData = cache.get('daily_top_matches');
+  
   if (status !== 'completed') return res.json({ message: "Scanning...", matches: [], status: 'scanning' });
-  if (cachedMatches && cachedMatches.length === 0) return res.json({ message: "No matches today.", matches: [], status: 'empty' });
-  res.json({ matches: cachedMatches, status: 'success' });
+  
+  if (!cachedData || cachedData.matches.length === 0) {
+    return res.json({ 
+      message: "No matches available.", 
+      matches: [], 
+      isToday: true, 
+      nextDate: null, 
+      status: 'empty' 
+    });
+  }
+  
+  res.json({ 
+    matches: cachedData.matches, 
+    isToday: cachedData.isToday, 
+    nextDate: cachedData.nextDate, 
+    status: 'success' 
+  });
 });
 app.get('/api/live', (req, res) => res.json({ matches: [] }));
 app.get('/api/stats/:leagueId', (req, res) => {
