@@ -60,8 +60,7 @@ async function safeFetch(url) {
     }
     return res;
   }
-  // If exhausted, wait 60 seconds instead of crashing
-  console.log("⏳ All keys exhausted. Waiting 60 seconds for reset...");
+  console.log("⏳ All keys exhausted. Waiting 60 seconds...");
   await sleep(60000);
   return safeFetch(url); 
 }
@@ -79,34 +78,10 @@ async function fetchNews() {
       return { title: item.title, link: item.link, pubDate: item.pubDate, description: item.contentSnippet, image: imageUrl };
     });
     cache.set('latest_news', news);
-  } catch (error) {
-    console.error("News Error:", error.message);
-  }
+  } catch (error) { }
 }
 
-async function fetchAllStandings() {
-  console.log("📊 Fetching League Tables (with 60s delays)...");
-  const allStandings = {};
-  for (const league of LEAGUES) {
-    try {
-      const url = `${API_BASE}/competitions/${league.id}/standings?season=${SEASON_YEAR}`;
-      const res = await safeFetch(url);
-      const data = await res.json();
-      if (data.standings && data.standings[0]) {
-        const table = data.standings[0].table.map(entry => ({
-          position: entry.position, team: entry.team.name, logo: entry.team.crest,
-          played: entry.playedGames, won: entry.won, draw: entry.draw, lost: entry.lost,
-          points: entry.points, goalDifference: entry.goalDifference
-        }));
-        allStandings[league.id] = table;
-        console.log(`✅ Cached ${league.name} table.`);
-      }
-    } catch (error) { }
-    await sleep(60000); // Wait 1 minute before the next league table
-  }
-  cache.set('league_standings', allStandings);
-}
-
+// --- 1. MATCH SCANNER ---
 async function getLeagueAverage(leagueId) {
   const url = `${API_BASE}/competitions/${leagueId}/standings?season=${SEASON_YEAR}`;
   const res = await safeFetch(url);
@@ -125,79 +100,74 @@ async function getTeamRecentMatches(teamId) {
 }
 
 async function scanAllMatches() {
-  console.log("🌐 Running Daily Snapshot (Today's matches only)...");
+  console.log("🌐 1. Scanning TODAY's Matches...");
   const allProcessedMatches = [];
   
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
+  const endOfToday = new Date();
+  endOfToday.setHours(23, 59, 59, 999);
+
   try {
     for (const league of LEAGUES) {
-      console.log(`Analyzing ${league.name}...`);
+      console.log(`Checking ${league.name}...`);
       const fixtureUrl = `${API_BASE}/competitions/${league.id}/matches?status=SCHEDULED&season=${SEASON_YEAR}`;
       const fixtureRes = await safeFetch(fixtureUrl);
       const fixtureData = await fixtureRes.json();
       
       if (fixtureData.matches && fixtureData.matches.length > 0) {
-        
-        const now = new Date();
-        // Look at today and tomorrow (48 hours)
-        const next48Hours = new Date(now.getTime() + (48 * 60 * 60 * 1000));
-        
-        let upcomingMatches = fixtureData.matches.filter(m => new Date(m.utcDate) <= next48Hours);
-        
-        // If no matches in 48 hours, grab the next 1 match as fallback
-        if (upcomingMatches.length === 0) {
-          upcomingMatches = fixtureData.matches.slice(0, 1);
-        }
+        let todayMatches = fixtureData.matches.filter(m => {
+          const matchDate = new Date(m.utcDate);
+          return matchDate >= startOfToday && matchDate <= endOfToday;
+        });
 
-        const leagueAvg = await getLeagueAverage(league.id);
-        if (!leagueAvg) continue;
+        if (todayMatches.length > 0) {
+          const leagueAvg = await getLeagueAverage(league.id);
+          if (!leagueAvg) continue;
 
-        for (const fixture of upcomingMatches) {
-          const matchDate = new Date(fixture.utcDate);
-          const isWithin48Hours = matchDate <= next48Hours;
+          for (const fixture of todayMatches) {
+            const homeRecent = await getTeamRecentMatches(fixture.homeTeam.id);
+            const awayRecent = await getTeamRecentMatches(fixture.awayTeam.id);
+            const homeForm = calculateRecentForm(homeRecent, fixture.homeTeam.id, leagueAvg);
+            const awayForm = calculateRecentForm(awayRecent, fixture.awayTeam.id, leagueAvg);
 
-          const homeRecent = await getTeamRecentMatches(fixture.homeTeam.id);
-          const awayRecent = await getTeamRecentMatches(fixture.awayTeam.id);
-          const homeForm = calculateRecentForm(homeRecent, fixture.homeTeam.id, leagueAvg);
-          const awayForm = calculateRecentForm(awayRecent, fixture.awayTeam.id, leagueAvg);
-
-          const matchResult = calculateMatchResult(homeForm.attack, homeForm.defense, awayForm.attack, awayForm.defense);
-          const bttsData = calculateBTTS(homeForm.attack, homeForm.defense, awayForm.attack, awayForm.defense);
-          const overUnderData = calculateOverUnder(homeForm.attack, homeForm.defense, awayForm.attack, awayForm.defense);
-          const maxWinProb = Math.max(matchResult.homeWin, matchResult.awayWin);
-          
-          const matchData = {
-            id: fixture.id, homeTeam: fixture.homeTeam.name, awayTeam: fixture.awayTeam.name,
-            homeLogo: fixture.homeTeam.crest, awayLogo: fixture.awayTeam.crest,
-            league: league.name, date: fixture.utcDate,
-            isFuture: !isWithin48Hours,
-            homeForm: homeForm.formString, awayForm: awayForm.formString,
-            predictions: { ...matchResult, ...bttsData, ...overUnderData, confidence: maxWinProb }
-          };
-          
-          savePrediction(matchData, matchData.predictions);
-          allProcessedMatches.push(matchData);
+            const matchResult = calculateMatchResult(homeForm.attack, homeForm.defense, awayForm.attack, awayForm.defense);
+            const bttsData = calculateBTTS(homeForm.attack, homeForm.defense, awayForm.attack, awayForm.defense);
+            const overUnderData = calculateOverUnder(homeForm.attack, homeForm.defense, awayForm.attack, awayForm.defense);
+            const maxWinProb = Math.max(matchResult.homeWin, matchResult.awayWin);
+            
+            const matchData = {
+              id: fixture.id, homeTeam: fixture.homeTeam.name, awayTeam: fixture.awayTeam.name,
+              homeLogo: fixture.homeTeam.crest, awayLogo: fixture.awayTeam.crest,
+              league: league.name, date: fixture.utcDate, isFuture: false,
+              homeForm: homeForm.formString, awayForm: awayForm.formString,
+              predictions: { ...matchResult, ...bttsData, ...overUnderData, confidence: maxWinProb }
+            };
+            
+            savePrediction(matchData, matchData.predictions);
+            allProcessedMatches.push(matchData);
+          }
+        } else {
+          console.log(`No matches today in ${league.name}.`);
         }
       }
       
-      // WAIT 60 SECONDS BEFORE THE NEXT LEAGUE
       if (league.id !== LEAGUES[LEAGUES.length - 1].id) {
-        console.log("⏳ Waiting 60 seconds for API limits to reset before next league...");
+        console.log("⏳ Waiting 60 seconds before next league...");
         await sleep(60000);
       }
     }
 
     if (allProcessedMatches.length > 0) {
       cache.set('all_matches_data', allProcessedMatches);
-      const sortedMatches = allProcessedMatches.sort((a, b) => {
-        if (a.isFuture === b.isFuture) return b.predictions.confidence - a.predictions.confidence;
-        return a.isFuture ? 1 : -1;
-      });
+      const sortedMatches = allProcessedMatches.sort((a, b) => b.predictions.confidence - a.predictions.confidence);
       cache.set('daily_top_matches', sortedMatches.slice(0, 10));
       cache.set('scan_status', 'completed');
-      console.log(`✅ Snapshot Complete. Cached ${sortedMatches.length} matches.`);
+      console.log(`✅ Matches Scanned. Cached ${sortedMatches.length} matches for TODAY.`);
     } else {
       cache.set('scan_status', 'completed');
       cache.set('daily_top_matches', []);
+      console.log("✅ No matches today in any league.");
     }
   } catch (error) {
     console.error("Scanner Error:", error.message);
@@ -205,20 +175,51 @@ async function scanAllMatches() {
   }
 }
 
+// --- 2. TABLE SCANNER ---
+async function fetchAllStandings() {
+  console.log("📊 2. Fetching League Tables (with 60s delays)...");
+  const allStandings = {};
+  for (const league of LEAGUES) {
+    try {
+      const url = `${API_BASE}/competitions/${league.id}/standings?season=${SEASON_YEAR}`;
+      const res = await safeFetch(url);
+      const data = await res.json();
+      if (data.standings && data.standings[0]) {
+        const table = data.standings[0].table.map(entry => ({
+          position: entry.position, team: entry.team.name, logo: entry.team.crest,
+          played: entry.playedGames, won: entry.won, draw: entry.draw, lost: entry.lost,
+          points: entry.points, goalDifference: entry.goalDifference
+        }));
+        allStandings[league.id] = table;
+      }
+    } catch (error) { }
+    await sleep(60000); 
+  }
+  cache.set('league_standings', allStandings);
+  console.log("✅ Tables Fetched.");
+}
+
+// --- STARTUP SEQUENCE ---
 fetchNews();
-setTimeout(fetchAllStandings, 5000); 
-setTimeout(scanAllMatches, 60000); 
+setTimeout(scanAllMatches, 5000);       // 1. Scan Matches (after 5s)
+setTimeout(fetchAllStandings, 120000);  // 2. Fetch Tables (after 2 minutes)
 
+// CRON JOBS
 cron.schedule('*/30 * * * *', () => { fetchNews(); }); 
-cron.schedule('0 6 * * *', () => { scanAllMatches(); fetchAllStandings(); }); 
+cron.schedule('0 6 * * *', () => { 
+  console.log("⏰ 6 AM Daily Snapshot Triggered");
+  scanAllMatches(); 
+  setTimeout(fetchAllStandings, 120000); // Tables 2 mins after matches
+}); 
 
+// --- ENDPOINTS ---
 app.get('/', (req, res) => res.send('🔒 BK NEXUS Backend is Secure.'));
 app.get('/api/news', (req, res) => res.json({ news: cache.get('latest_news') || [] }));
 app.get('/api/daily-picks', (req, res) => {
   const status = cache.get('scan_status');
   const cachedMatches = cache.get('daily_top_matches');
   if (status !== 'completed') return res.json({ message: "Scanning...", matches: [], status: 'scanning' });
-  if (cachedMatches && cachedMatches.length === 0) return res.json({ message: "No matches.", matches: [], status: 'empty' });
+  if (cachedMatches && cachedMatches.length === 0) return res.json({ message: "No matches today.", matches: [], status: 'empty' });
   res.json({ matches: cachedMatches, status: 'success' });
 });
 app.get('/api/live', (req, res) => res.json({ matches: [] }));
