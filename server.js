@@ -189,7 +189,7 @@ async function scanAllMatches() {
       const sortedMatches = allProcessedMatches.sort((a, b) => b.predictions.confidence - a.predictions.confidence);
       
       // Limit to Top 5
-      const topMatches = sortedMatches.slice(0, 5);
+      const topMatches = sortedMatches.slice(0, 2);
       
       cache.set('daily_top_matches', {
         isToday: isToday,
