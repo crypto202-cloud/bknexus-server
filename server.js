@@ -173,10 +173,6 @@ async function scanAllMatches() {
       }
       
       // If we found at least 2 matches today, we don't need to scan all leagues
-      if (isToday && allProcessedMatches.length >= 2) {
-         console.log("Found enough matches for today. Stopping scan to save API.");
-         break;
-      }
 
       if (league.id !== LEAGUES[LEAGUES.length - 1].id) {
         console.log("⏳ Waiting 60 seconds...");
